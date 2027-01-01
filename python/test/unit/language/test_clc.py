@@ -338,3 +338,155 @@ def test_clc_ws_consan_1cta(device, fresh_knobs):
     num_tiles = max(64, num_sms * 32)
     counts = _run_clc_ws_tma_matmul(128, num_tiles * 64, 128, device, 1)
     assert torch.all(counts == 1)
+
+
+@triton.jit
+def _clc_early_return_helper(a, b, cond_val):
+    if cond_val > 1:
+        return a + b
+    return a - b
+
+
+@triton.jit
+def _clc_early_return_helper_kernel(x_ptr, y_ptr, out_ptr, counts, threshold, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    res = _clc_early_return_helper(x, y, pid - threshold)
+    tl.store(out_ptr + offs, res)
+    tl.atomic_add(counts + pid, 1)
+
+
+@triton.jit
+def _clc_direct_early_return_kernel(x_ptr, y_ptr, out_ptr, counts, threshold, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    tl.atomic_add(counts + pid, 1)
+    if pid < threshold:
+        tl.store(out_ptr + offs, x + y)
+        return
+    tl.store(out_ptr + offs, x - y)
+
+
+@requires_clc
+def test_clc_early_return_helper(device):
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    grid_x = 64 * num_sms
+    block = 128
+    threshold = grid_x // 2
+    x = torch.randint(-1000, 1000, (grid_x, block), dtype=torch.int32, device=device)
+    y = torch.randint(-1000, 1000, (grid_x, block), dtype=torch.int32, device=device)
+    out = torch.empty_like(x)
+    counts = torch.zeros(grid_x, dtype=torch.int32, device=device)
+
+    compiled = _clc_early_return_helper_kernel[(grid_x, )](
+        x,
+        y,
+        out,
+        counts,
+        threshold,
+        BLOCK=block,
+        num_warps=4,
+        num_ctas=1,
+        clc=True,
+    )
+
+    assert "clusterlaunchcontrol.try_cancel" in compiled.asm["ptx"]
+    assert torch.all(counts == 1)
+    pids = torch.arange(grid_x, dtype=torch.int32, device=device)[:, None]
+    expected = torch.where((pids - threshold) > 1, x + y, x - y)
+    assert torch.equal(out, expected)
+
+
+@requires_clc
+def test_clc_direct_early_return(device):
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    grid_x = 64 * num_sms
+    block = 128
+    threshold = grid_x // 2
+    x = torch.randint(-1000, 1000, (grid_x, block), dtype=torch.int32, device=device)
+    y = torch.randint(-1000, 1000, (grid_x, block), dtype=torch.int32, device=device)
+    out = torch.empty_like(x)
+    counts = torch.zeros(grid_x, dtype=torch.int32, device=device)
+
+    compiled = _clc_direct_early_return_kernel[(grid_x, )](
+        x,
+        y,
+        out,
+        counts,
+        threshold,
+        BLOCK=block,
+        num_warps=4,
+        num_ctas=1,
+        clc=True,
+    )
+
+    assert "clusterlaunchcontrol.try_cancel" in compiled.asm["ptx"]
+    assert torch.all(counts == 1)
+    pids = torch.arange(grid_x, dtype=torch.int32, device=device)[:, None]
+    expected = torch.where(pids < threshold, x + y, x - y)
+    assert torch.equal(out, expected)
+
+
+@triton.jit
+def _clc_multi_early_return_helper(acc, step, pid):
+    if (pid % 2 == 0) & (step == 0):
+        return acc + 5
+    if step == 2:
+        return acc + 10
+    if step == 3:
+        return acc + 20
+    return acc + 1
+
+
+@triton.jit
+def _clc_loop_multi_early_return_kernel(x_ptr, out_ptr, counts, limit, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.load(x_ptr + offs)
+    for step in range(4):
+        acc = _clc_multi_early_return_helper(acc, step, pid)
+    tl.atomic_add(counts + pid, 1)
+    if pid < limit // 3:
+        tl.store(out_ptr + offs, acc + 1)
+        return
+    if pid < (2 * limit) // 3:
+        tl.store(out_ptr + offs, acc + 2)
+        return
+    tl.store(out_ptr + offs, acc + 3)
+
+
+@requires_clc
+def test_clc_loop_multi_early_return(device):
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    grid_x = 64 * num_sms
+    block = 128
+    x = torch.randint(-1000, 1000, (grid_x, block), dtype=torch.int32, device=device)
+    out = torch.empty_like(x)
+    counts = torch.zeros(grid_x, dtype=torch.int32, device=device)
+
+    compiled = _clc_loop_multi_early_return_kernel[(grid_x, )](
+        x,
+        out,
+        counts,
+        grid_x,
+        BLOCK=block,
+        num_warps=4,
+        num_ctas=1,
+        clc=True,
+    )
+
+    assert "clusterlaunchcontrol.try_cancel" in compiled.asm["ptx"]
+    assert torch.all(counts == 1)
+    pids = torch.arange(grid_x, dtype=torch.int32, device=device)[:, None]
+    # Even pids take +5, +1, +10, +20 (= +36); odd pids take +1, +1, +10, +20 (= +32).
+    acc = x + torch.where(pids % 2 == 0, 36, 32)
+    expected = torch.where(
+        pids < grid_x // 3,
+        acc + 1,
+        torch.where(pids < (2 * grid_x) // 3, acc + 2, acc + 3),
+    )
+    assert torch.equal(out, expected)

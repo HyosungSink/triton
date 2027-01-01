@@ -1,9 +1,17 @@
 #include <array>
 
+#include "mlir/Conversion/ControlFlowToSCF/ControlFlowToSCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/CFGToSCF.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -19,6 +27,54 @@ namespace mlir::triton::nvidia_gpu {
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h.inc"
 
 namespace {
+
+// Lift multi-block CFGs to scf.if / scf.while (without scf.index_switch, which
+// downstream TritonGPU passes do not handle).
+class TritonCFGToSCFInterface final
+    : public mlir::ControlFlowToSCFTransformation {
+public:
+  FailureOr<Operation *> createStructuredBranchRegionOp(
+      OpBuilder &builder, Operation *controlFlowCondOp, TypeRange resultTypes,
+      MutableArrayRef<Region> regions) override {
+    auto switchOp = dyn_cast<cf::SwitchOp>(controlFlowCondOp);
+    if (!switchOp)
+      return mlir::ControlFlowToSCFTransformation::
+          createStructuredBranchRegionOp(builder, controlFlowCondOp,
+                                         resultTypes, regions);
+
+    auto caseValues = switchOp.getCaseValues();
+    if (!caseValues || caseValues->empty() ||
+        regions.size() != static_cast<size_t>(caseValues->size()) + 1)
+      return failure();
+
+    Location loc = controlFlowCondOp->getLoc();
+    Value flag = switchOp.getFlag();
+    Operation *outerIf = nullptr;
+    OpBuilder::InsertionGuard guard(builder);
+
+    for (auto [idx, caseVal] : llvm::enumerate(*caseValues)) {
+      Value cmpVal = arith::ConstantOp::create(
+          builder, loc, builder.getIntegerAttr(flag.getType(), caseVal));
+      Value cond = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                         flag, cmpVal);
+      auto ifOp = scf::IfOp::create(builder, loc, resultTypes, cond,
+                                    /*withElseRegion=*/true);
+      if (!outerIf) {
+        outerIf = ifOp;
+      } else if (!resultTypes.empty()) {
+        builder.setInsertionPointAfter(ifOp);
+        scf::YieldOp::create(builder, loc, ifOp.getResults());
+      }
+
+      ifOp.getThenRegion().takeBody(regions[idx + 1]);
+      if (idx + 1 == static_cast<size_t>(caseValues->size()))
+        ifOp.getElseRegion().takeBody(regions[0]);
+      else
+        builder.setInsertionPointToStart(ifOp.elseBlock());
+    }
+    return outerIf;
+  }
+};
 
 static RankedTensorType getResponseTensorType(tt::FuncOp kernel) {
   MLIRContext *ctx = kernel.getContext();
@@ -43,8 +99,28 @@ static ttg::MemDescType getResponseBufferType(MLIRContext *ctx,
                                memorySpace, /*mutableMemory=*/true);
 }
 
-static LogicalResult validateKernel(tt::FuncOp kernel) {
-  if (!kernel.getBody().hasOneBlock())
+static LogicalResult validateAndStructureKernel(tt::FuncOp kernel) {
+  if (kernel.getBody().empty())
+    return kernel.emitError("CLC conversion requires a kernel body");
+  if (kernel.getNumResults() != 0)
+    return kernel.emitError("CLC conversion requires a kernel with no results");
+
+  if (!kernel.getBody().hasOneBlock()) {
+    IRRewriter rewriter(kernel.getContext());
+    (void)mlir::eraseUnreachableBlocks(rewriter, kernel.getBody(),
+                                       /*recurse=*/false);
+  }
+
+  if (!kernel.getBody().hasOneBlock()) {
+    TritonCFGToSCFInterface interface;
+    DominanceInfo domInfo(kernel);
+    if (failed(mlir::transformCFGToSCF(kernel.getBody(), interface, domInfo)))
+      return kernel.emitError(
+          "CLC conversion failed to structure kernel control flow");
+  }
+
+  if (!kernel.getBody().hasOneBlock() ||
+      !isa<tt::ReturnOp>(kernel.getBody().front().getTerminator()))
     return kernel.emitError(
         "CLC conversion requires one top-level kernel block");
   return success();
@@ -161,7 +237,7 @@ public:
         if (walk.wasInterrupted())
           return signalPassFailure();
       } else {
-        if (failed(validateKernel(func)))
+        if (failed(validateAndStructureKernel(func)))
           return signalPassFailure();
         convertToCLC(func);
       }
