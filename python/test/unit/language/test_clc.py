@@ -338,3 +338,113 @@ def test_clc_ws_consan_1cta(device, fresh_knobs):
     num_tiles = max(64, num_sms * 32)
     counts = _run_clc_ws_tma_matmul(128, num_tiles * 64, 128, device, 1)
     assert torch.all(counts == 1)
+
+
+def _run_clc_1d_early_return(kernel, x, *extra_args, block, device):
+    grid_x = x.numel() // block
+    out = torch.empty_like(x)
+    counts = torch.zeros(grid_x, dtype=torch.int32, device=device)
+    compiled = kernel[(grid_x, )](x, *extra_args, out, counts, BLOCK=block, num_warps=4, clc=True)
+    assert "clusterlaunchcontrol.try_cancel" in compiled.asm["ptx"]
+    assert torch.all(counts == 1)
+    return out
+
+
+@triton.jit
+def _clc_early_return_helper(a, b, n):
+    if n > 1:
+        return a + b
+    return a - b
+
+
+@triton.jit
+def _clc_helper_early_return_kernel(x_ptr, y_ptr, n, out_ptr, counts, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    tl.store(out_ptr + offs, _clc_early_return_helper(x, y, n + pid))
+    tl.atomic_add(counts + pid, 1)
+
+
+@requires_clc
+def test_clc_helper_early_return(device):
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    grid_x, block, n = 64 * num_sms, 128, -16
+    x = torch.arange(grid_x * block, dtype=torch.int32, device=device)
+    y = torch.full_like(x, 7)
+    out = _run_clc_1d_early_return(_clc_helper_early_return_kernel, x, y, n, block=block, device=device)
+    pids = torch.arange(grid_x, dtype=torch.int32, device=device).repeat_interleave(block)
+    assert torch.equal(out, torch.where((n + pids) > 1, x + y, x - y))
+
+
+@triton.jit
+def _clc_direct_early_return_kernel(out_ptr, counts, GRID_X: tl.constexpr):
+    pid_x = tl.program_id(0)
+    if pid_x % 3 == 0:
+        pid_y = tl.program_id(1)
+        tl.atomic_add(counts + pid_y * GRID_X + pid_x, 1)
+        return
+    pid_y = tl.program_id(1)
+    idx = pid_y * GRID_X + pid_x
+    tl.atomic_add(counts + idx, 1)
+    tl.store(out_ptr + idx, idx)
+
+
+@requires_clc
+def test_clc_direct_early_return(device):
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    grid_x, grid_y = 64 * num_sms, 2
+    total = grid_x * grid_y
+    out = torch.full((total, ), -1, dtype=torch.int32, device=device)
+    counts = torch.zeros(total, dtype=torch.int32, device=device)
+    compiled = _clc_direct_early_return_kernel[(grid_x, grid_y)](
+        out,
+        counts,
+        GRID_X=grid_x,
+        num_warps=4,
+        clc=True,
+    )
+    assert "clusterlaunchcontrol.try_cancel" in compiled.asm["ptx"]
+    assert torch.all(counts == 1)
+    linear = torch.arange(total, dtype=torch.int32, device=device)
+    assert torch.equal(out, torch.where((linear % grid_x) % 3 == 0, -1, linear))
+
+
+@triton.jit
+def _clc_inner_early_return_helper(acc, step):
+    if step == 2:
+        return acc * 2
+    return acc + (step + 1)
+
+
+@triton.jit
+def _clc_loop_early_return_helper(val, n, steps):
+    if n == 0:
+        return val + 100
+    acc = val
+    for i in range(steps):
+        acc = _clc_inner_early_return_helper(acc, i)
+    return acc
+
+
+@triton.jit
+def _clc_helper_loop_early_return_kernel(x_ptr, steps, out_ptr, counts, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    tl.store(out_ptr + offs, _clc_loop_early_return_helper(x, pid % 3, steps))
+    tl.atomic_add(counts + pid, 1)
+
+
+@requires_clc
+def test_clc_helper_loop_early_return(device):
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    grid_x, block, steps = 64 * num_sms, 64, 5
+    x = torch.arange(grid_x * block, dtype=torch.int32, device=device) % 19
+    out = _run_clc_1d_early_return(_clc_helper_loop_early_return_kernel, x, steps, block=block, device=device)
+    pids = torch.arange(grid_x, dtype=torch.int32, device=device).repeat_interleave(block)
+    loop_res = x
+    for step in range(steps):
+        loop_res = loop_res * 2 if step == 2 else loop_res + (step + 1)
+    assert torch.equal(out, torch.where((pids % 3) == 0, x + 100, loop_res))
