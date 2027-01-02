@@ -44,21 +44,19 @@ static ttg::MemDescType getResponseBufferType(MLIRContext *ctx,
 }
 
 static LogicalResult validateKernel(tt::FuncOp kernel) {
-  if (!kernel.getBody().hasOneBlock())
+  if (kernel.getNumResults() != 0)
     return kernel.emitError(
-        "CLC conversion requires one top-level kernel block");
+        "CLC conversion requires a kernel with no return values");
   return success();
 }
 
 static void convertToCLC(tt::FuncOp kernel) {
-  Block &body = kernel.getBody().front();
-  auto returnOp = cast<tt::ReturnOp>(body.getTerminator());
+  Region &kernelBody = kernel.getBody();
+  Block &body = kernelBody.front();
+  bool isSingleReturnBlock =
+      kernelBody.hasOneBlock() && isa<tt::ReturnOp>(body.getTerminator());
   Location loc = kernel.getLoc();
   MLIRContext *ctx = kernel.getContext();
-
-  SmallVector<Operation *> kernelOps;
-  for (Operation &op : body.without_terminator())
-    kernelOps.push_back(&op);
 
   std::array<SmallVector<tt::GetProgramIdOp>, 3> pidsByAxis;
   kernel.walk([&](tt::GetProgramIdOp pidOp) {
@@ -71,7 +69,9 @@ static void convertToCLC(tt::FuncOp kernel) {
       usedAxes.push_back(axis);
   }
 
-  OpBuilder builder(returnOp);
+  Block::iterator firstOrigOp = body.begin();
+  OpBuilder builder(ctx);
+  builder.setInsertionPointToStart(&body);
   SmallVector<Value> initialPIDs;
   SmallVector<Type> pidTypes;
   for (unsigned axis : usedAxes) {
@@ -105,8 +105,27 @@ static void convertToCLC(tt::FuncOp kernel) {
       builder, loc, getResponseBufferType(ctx, ttg::lookupNumCTAs(kernel)),
       response, 16);
 
-  for (Operation *op : kernelOps)
-    op->moveBefore(after, after->end());
+  if (isSingleReturnBlock) {
+    after->getOperations().splice(after->end(), body.getOperations(),
+                                  firstOrigOp,
+                                  Block::iterator(body.getTerminator()));
+  } else {
+    builder.setInsertionPointToEnd(after);
+    auto execRegion = scf::ExecuteRegionOp::create(builder, loc, TypeRange{});
+    body.splitBlock(firstOrigOp);
+    execRegion.getRegion().getBlocks().splice(
+        execRegion.getRegion().end(), kernelBody.getBlocks(),
+        std::next(kernelBody.begin()), kernelBody.end());
+    for (Block &block : execRegion.getRegion()) {
+      if (auto returnOp = dyn_cast<tt::ReturnOp>(block.getTerminator())) {
+        builder.setInsertionPoint(returnOp);
+        scf::YieldOp::create(builder, returnOp.getLoc());
+        returnOp.erase();
+      }
+    }
+    builder.setInsertionPointToEnd(&body);
+    tt::ReturnOp::create(builder, loc);
+  }
 
   for (auto [axisIndex, axis] : llvm::enumerate(usedAxes)) {
     Value logicalPID = after->getArgument(axisIndex);

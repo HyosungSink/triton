@@ -164,3 +164,106 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // CHECK-LABEL: tt.func public @multi_block_merge
+  tt.func public @multi_block_merge(%out: !tt.ptr<i32>, %cond: i1) {
+    // CHECK: tt.get_program_id x
+    // CHECK-NOT: tt.get_program_id
+    // CHECK: scf.while
+    // CHECK: ^bb0(%[[PID:.*]]: i32, %{{.*}}: i1):
+    // CHECK: %[[RESPONSE:.*]] = ttng.clc_try_cancel_sync
+    // CHECK-NEXT: %[[MARKER:.*]] = ttg.local_alloc %[[RESPONSE]]
+    // CHECK: scf.execute_region {
+    // CHECK-NOT: tt.get_program_id
+    // CHECK: cf.cond_br %{{.*}}, ^[[BB1:bb[0-9]+]], ^[[BB2:bb[0-9]+]]
+    // CHECK: ^[[BB1]]:
+    // CHECK: cf.br ^[[BB3:bb[0-9]+]](%{{.*}} : i32)
+    // CHECK: ^[[BB2]]:
+    // CHECK: cf.br ^[[BB3]](%{{.*}} : i32)
+    // CHECK: ^[[BB3]](%[[VAL:.*]]: i32):
+    // CHECK-NOT: tt.get_program_id
+    // CHECK: tt.addptr %{{.*}}, %[[PID]]
+    // CHECK: tt.store %{{.*}}, %[[VAL]]
+    // CHECK-NEXT: scf.yield
+    // CHECK-NEXT: }
+    // CHECK: ttng.clc_load_result %[[MARKER]]
+    // CHECK: ttng.clc_get_program_id {{.*}}, x
+    // CHECK: scf.yield {{.*}}, {{.*}} : i32, i1
+    // CHECK: }
+    // CHECK-NEXT: tt.return
+    %pid0 = tt.get_program_id x : i32
+    cf.cond_br %cond, ^bb1, ^bb2
+  ^bb1:
+    %c1 = arith.constant 1 : i32
+    %v1 = arith.addi %pid0, %c1 : i32
+    cf.br ^bb3(%v1 : i32)
+  ^bb2:
+    %c2 = arith.constant 2 : i32
+    %v2 = arith.subi %pid0, %c2 : i32
+    cf.br ^bb3(%v2 : i32)
+  ^bb3(%val: i32):
+    %pid1 = tt.get_program_id x : i32
+    %ptr = tt.addptr %out, %pid1 : !tt.ptr<i32>, i32
+    tt.store %ptr, %val : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // CHECK-LABEL: tt.func public @multiple_returns
+  tt.func public @multiple_returns(%out: !tt.ptr<i32>, %cond: i1) {
+    // CHECK: tt.get_program_id x
+    // CHECK: tt.get_program_id y
+    // CHECK-NOT: tt.get_program_id
+    // CHECK: scf.while
+    // CHECK: ^bb0(%[[PID_X:.*]]: i32, %[[PID_Y:.*]]: i32, %{{.*}}: i1):
+    // CHECK: %[[RESPONSE:.*]] = ttng.clc_try_cancel_sync
+    // CHECK-NEXT: %[[MARKER:.*]] = ttg.local_alloc %[[RESPONSE]]
+    // CHECK: scf.execute_region {
+    // CHECK-NOT: tt.get_program_id
+    // CHECK: cf.cond_br %{{.*}}, ^[[EARLY:bb[0-9]+]], ^[[FALLTHROUGH:bb[0-9]+]]
+    // CHECK: ^[[EARLY]]:
+    // CHECK-NOT: tt.get_program_id
+    // CHECK: tt.addptr %{{.*}}, %[[PID_X]]
+    // CHECK: tt.store
+    // CHECK-NEXT: scf.yield
+    // CHECK: ^[[FALLTHROUGH]]:
+    // CHECK-NOT: tt.get_program_id
+    // CHECK: tt.addptr %{{.*}}, %[[PID_Y]]
+    // CHECK: tt.store
+    // CHECK-NEXT: scf.yield
+    // CHECK-NEXT: }
+    // CHECK: ttng.clc_load_result %[[MARKER]]
+    // CHECK: ttng.clc_get_program_id {{.*}}, x
+    // CHECK: ttng.clc_get_program_id {{.*}}, y
+    // CHECK: scf.yield {{.*}}, {{.*}}, {{.*}} : i32, i32, i1
+    // CHECK: }
+    // CHECK-NEXT: tt.return
+    %pid_x = tt.get_program_id x : i32
+    cf.cond_br %cond, ^bb1, ^bb2
+  ^bb1:
+    %ptr_x = tt.addptr %out, %pid_x : !tt.ptr<i32>, i32
+    tt.store %ptr_x, %pid_x : !tt.ptr<i32>
+    tt.return
+  ^bb2:
+    %pid_y = tt.get_program_id y : i32
+    %ptr_y = tt.addptr %out, %pid_y : !tt.ptr<i32>, i32
+    tt.store %ptr_y, %pid_y : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // expected-error @+1 {{CLC conversion requires a kernel with no return values}}
+  tt.func public @kernel_with_result() -> i32 {
+    %c0 = arith.constant 0 : i32
+    tt.return %c0 : i32
+  }
+}
